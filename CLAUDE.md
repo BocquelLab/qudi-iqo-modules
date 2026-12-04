@@ -34,6 +34,15 @@ amplifier and the detector's 5 V). Not the NI card, not the RFSoC. qudi module `
 (read only; never write its output pins from qudi, the board's open-drain outputs may drive relays). Its firmware
 scales the ADC with 3.0 V although VDDA is the 3.3 V rail (corrected by `voltage_scale`).
 
+Confocal scan: attocube ANSxy100lr xy scanner on two ANM200 modules of an **ANC300** (192.168.0.5, "Instruments"
+network, telnet console port 7230). NI ao0 -> ANC300 axis 1 DC-IN (x), ao1 -> axis 2 (y), gain 15; 0-4.0 V at the NI
+= 0-60 V = room-temperature maximum. The ANC300 limits do not apply to DC-IN: the NI voltage ranges in `lab_setup.cfg`
+are the only protection. `hardware/bocquellab/attocube_anc300.py` switches the axes (GND on activation and
+deactivation), `hardware/bocquellab/attocube_ni_scanning_probe_interfuse.py` (config name `ni_scanner`) sets ao0/ao1 to
+0 V before DC-IN goes on and ramps them to 0 V before GND. Without its `anc300` connector it is a blind scan. qudi-env
+must stay on PySide6 6.10.3: 6.12 sends the interfuse's queued signals to the wrong method (scans never end), 6.11.x
+and 6.12.0 collapse the GUI value fields.
+
 ## Config files: dummy vs lab
 
 - **`C:\Software\qudi-config\dummy.cfg`** — development on **any PC**. Dummy hardware only (`hardware/dummy/*`).
@@ -566,6 +575,7 @@ not installed yet; line length 120 per `pyproject.toml`).
 | NI-DAQmx | `ni_x_series/ni_x_series_analog_output.py` | `ProcessSetpointInterface` + `ProcessControlSwitchMixin` |
 | Shared connection module without interface (other hardware modules connect to it), `simulate` option, lab packages imported in `on_activate` | `bocquellab/rfsoc_qick_board.py` | — (`Base`) |
 | Binary packet protocol over USB CDC with pyserial (the device does not answer through NI-VISA), calibration table | `bocquellab/usbadc.py` | `ProcessValueInterface` |
+| Telnet console over a plain TCP socket (password prompt, telnet negotiation bytes), one session per command group | `bocquellab/attocube_anc300.py` | — (`Base`) |
 | Dummy with ConfigOption constructor + constraints | `dummy/process_control_dummy.py` | `ProcessControlInterface` |
 | Dummy with StatusVar | `dummy/switch_dummy.py` | `SwitchInterface` |
 | Hardware → hardware (interfuse) | `interfuse/switch_combiner_interfuse.py` | `SwitchInterface` |
