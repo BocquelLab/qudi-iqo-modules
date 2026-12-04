@@ -39,7 +39,11 @@ network, telnet console port 7230). NI ao0 -> ANC300 axis 1 DC-IN (x), ao1 -> ax
 = 0-60 V = room-temperature maximum. The ANC300 limits do not apply to DC-IN: the NI voltage ranges in `lab_setup.cfg`
 are the only protection. `hardware/bocquellab/attocube_anc300.py` switches the axes (GND on activation and
 deactivation), `hardware/bocquellab/attocube_ni_scanning_probe_interfuse.py` (config name `ni_scanner`) sets ao0/ao1 to
-0 V before DC-IN goes on and ramps them to 0 V before GND. Without its `anc300` connector it is a blind scan. qudi-env
+0 V before DC-IN goes on, then ramps to the last cursor position (written to
+`%APPDATA%\qudi
+i_scanner_position.json` at every move), and ramps to 0 V before GND. Without its `anc300`
+connector it is a blind scan. `gui/bocquellab/scanning/scannergui.py` keeps the upstream GUI from moving the
+scanner to the start of the last scan when it opens. qudi-env
 must stay on PySide6 6.10.3: 6.12 sends the interfuse's queued signals to the wrong method (scans never end), 6.11.x
 and 6.12.0 collapse the GUI value fields.
 

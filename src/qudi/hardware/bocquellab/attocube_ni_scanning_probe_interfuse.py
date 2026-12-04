@@ -22,13 +22,17 @@ If not, see <https://www.gnu.org/licenses/>.
 
 __all__ = ['AttocubeNiScanningProbeInterfuse']
 
+import json
+import os
 import time
 
 import numpy as np
 from PySide6 import QtCore
 
+from qudi.core.configoption import ConfigOption
 from qudi.core.connector import Connector
 from qudi.hardware.interfuse.ni_scanning_probe_interfuse import NiScanningProbeInterfuse
+from qudi.util.paths import get_appdata_dir
 
 
 class AttocubeNiScanningProbeInterfuse(NiScanningProbeInterfuse):
@@ -36,12 +40,18 @@ class AttocubeNiScanningProbeInterfuse(NiScanningProbeInterfuse):
 
     Activation: the upstream activation (the NI outputs return to their last setpoint while the ANC300 axes are
     still in GND), then the NI outputs of all scanner axes are set to the start of their range (0 V), and only
-    then the ANC300 axes are switched to DC-IN. The scanner starts at the range start; nothing jumps on the piezo.
-    If the ANC300 cannot be switched, it is put back in GND and the activation fails.
+    then the ANC300 axes are switched to DC-IN; nothing jumps on the piezo. With restore_position (default) the
+    outputs then ramp at maximum_move_velocity to the position saved at the last deactivation (clipped to the
+    position ranges). Without a position sensor the piezo comes back only approximately (hysteresis, creep: a few %
+    of the distance); refocus with the optimizer. If the ANC300 cannot be switched or the ramp fails, the axes are
+    put back in GND and the activation fails.
 
-    Deactivation (also when qudi closes): any scan or cursor move is stopped, the NI outputs ramp to the range
-    start at maximum_move_velocity, then the ANC300 axes go to GND (the ANC300 module grounds them again when it
-    is deactivated itself).
+    Deactivation (also when qudi closes): any scan or cursor move is stopped, the position is saved, the NI
+    outputs ramp to the range start at maximum_move_velocity, then the ANC300 axes go to GND (the ANC300 module
+    grounds them again when it is deactivated itself).
+
+    The position is written to %APPDATA%\qudi\<module name>_position.json at every cursor move (target of
+    move_absolute) and on deactivation, so it survives a qudi crash.
 
     Without the optional anc300 connector it behaves like the upstream interfuse (blind scan: NI outputs only).
     If qudi crashes, nothing grounds the axes: the ANC300 stays in DC-IN at the last NI voltage.
@@ -64,9 +74,11 @@ class AttocubeNiScanningProbeInterfuse(NiScanningProbeInterfuse):
             input_channel_units: {APD1: 'c/s'}
             maximum_move_velocity: 100e-6
             default_backward_resolution: 50
+            restore_position: True  # optional: ramp back to the last saved position after switching DC-IN on
     """
 
     _anc300 = Connector(name='anc300', interface='AttocubeANC300', optional=True)
+    _restore_position = ConfigOption(name='restore_position', default=True)
 
     _RAMP_STEP_TIME = 0.01  # s between two NI output steps of the ramp on deactivation
 
@@ -86,6 +98,9 @@ class AttocubeNiScanningProbeInterfuse(NiScanningProbeInterfuse):
             self._write_ao_positions(start)
             self._target_pos = dict(start)
             anc.enable_dc_in(list(self.constraints.axes))
+            restored = self._position_to_restore()
+            if restored:
+                self._ramp_ao_to(restored)
         except Exception:
             try:
                 anc.ground()
@@ -93,7 +108,8 @@ class AttocubeNiScanningProbeInterfuse(NiScanningProbeInterfuse):
                 self.log.exception('Could not put the ANC300 axes back in GND. Check the front panel.')
             super().on_deactivate()
             raise
-        self.log.info(f'Scanner at the range start {start}, ANC300 axes {list(self.constraints.axes)} in DC-IN.')
+        self.log.info(f'ANC300 axes {list(self.constraints.axes)} in DC-IN, scanner at '
+                      f'{self._target_pos}' + (' (restored)' if restored else ' (range start)'))
 
     def on_deactivate(self):
         anc = self._anc300()
@@ -101,6 +117,7 @@ class AttocubeNiScanningProbeInterfuse(NiScanningProbeInterfuse):
             super().on_deactivate()  # stops the cursor move and a running scan frame
         finally:
             if anc is not None:
+                self._save_position(self._target_pos, 'deactivation')
                 try:
                     self._ramp_ao_to(self._range_start())
                 except Exception:
@@ -110,6 +127,12 @@ class AttocubeNiScanningProbeInterfuse(NiScanningProbeInterfuse):
                         anc.ground()
                     except Exception:
                         self.log.exception('Could not put the ANC300 axes in GND. Check the front panel.')
+
+    def move_absolute(self, position, velocity=None, blocking=False):
+        target = super().move_absolute(position, velocity=velocity, blocking=blocking)
+        if self._anc300() is not None and not self.is_scan_running:
+            self._save_position(target, 'move')
+        return target
 
     # start and stop scan are invoked by name (QMetaObject.invokeMethod): keep them as slots of this class
     @QtCore.Slot()
@@ -121,6 +144,52 @@ class AttocubeNiScanningProbeInterfuse(NiScanningProbeInterfuse):
         super()._stop_scan()
 
     # ---------------------------------------------------------------- helpers
+    def _position_to_restore(self):
+        """ Saved position of every scanner axis, clipped to the position ranges; None if nothing to restore. """
+        if not self._restore_position:
+            return None
+        saved = self._load_position()
+        if saved is None:
+            return None
+        axes = self.constraints.axes
+        if set(saved) != set(axes):
+            self.log.warning(f'Saved position {saved} does not match the scanner axes {list(axes)}; not restored.')
+            return None
+        position = {ax: float(np.clip(float(saved[ax]), *axes[ax].position.bounds)) for ax in axes}
+        if position == self._range_start():
+            return None
+        return position
+
+    @property
+    def _position_file(self):
+        return os.path.join(get_appdata_dir(create_missing=True), f'{self.module_name}_position.json')
+
+    def _save_position(self, position, reason):
+        """ Write the position (m per axis) at once, atomically; never raises. """
+        try:
+            data = {'position': {ax: float(np.squeeze(pos)) for ax, pos in dict(position).items()},
+                    'saved': time.strftime('%Y-%m-%d %H:%M:%S'), 'reason': reason}
+            tmp = self._position_file + '.tmp'
+            with open(tmp, 'w', encoding='utf-8') as file:
+                json.dump(data, file, indent=1)
+            os.replace(tmp, self._position_file)
+            self.log.debug(f'Scanner position saved ({reason}): {data["position"]}')
+        except Exception:
+            self.log.exception('Could not save the scanner position.')
+
+    def _load_position(self):
+        try:
+            with open(self._position_file, encoding='utf-8') as file:
+                data = json.load(file)
+            position = {str(ax): float(pos) for ax, pos in data['position'].items()}
+        except FileNotFoundError:
+            return None
+        except Exception:
+            self.log.exception(f'Could not read the saved scanner position {self._position_file}.')
+            return None
+        self.log.info(f'Saved scanner position {position} from {data.get("saved")} ({data.get("reason")}).')
+        return position
+
     def _range_start(self):
         return {ax: float(self.constraints.axes[ax].position.minimum) for ax in self.constraints.axes}
 
