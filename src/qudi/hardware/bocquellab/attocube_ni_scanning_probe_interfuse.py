@@ -93,7 +93,7 @@ class AttocubeNiScanningProbeInterfuse(NiScanningProbeInterfuse):
             super().on_deactivate()
             raise RuntimeError(f'Scanner axes {missing} have no ANC300 axis (anc300 option "axes": {anc.axes}).')
         try:
-            anc.ground()  # in case it was switched on the front panel since its activation
+            anc.ground(self._own_axes())  # in case it was switched on the front panel since its activation
             start = self._range_start()
             self._write_ao_positions(start)
             self._target_pos = dict(start)
@@ -103,7 +103,7 @@ class AttocubeNiScanningProbeInterfuse(NiScanningProbeInterfuse):
                 self._ramp_ao_to(restored)
         except Exception:
             try:
-                anc.ground()
+                anc.ground(self._own_axes())
             except Exception:
                 self.log.exception('Could not put the ANC300 axes back in GND. Check the front panel.')
             super().on_deactivate()
@@ -124,7 +124,7 @@ class AttocubeNiScanningProbeInterfuse(NiScanningProbeInterfuse):
                     self.log.exception('Ramp of the NI outputs to the range start failed; grounding anyway.')
                 finally:
                     try:
-                        anc.ground()
+                        anc.ground(self._own_axes())
                     except Exception:
                         self.log.exception('Could not put the ANC300 axes in GND. Check the front panel.')
 
@@ -133,6 +133,19 @@ class AttocubeNiScanningProbeInterfuse(NiScanningProbeInterfuse):
         if self._anc300() is not None and not self.is_scan_running:
             self._save_position(target, 'move')
         return target
+
+    # ---------------------------------------------------------------- for bocquellab/attocube_xyz_scanner.py
+    @property
+    def input_channel_mapping(self):
+        """ Scanner input channel name -> NI terminal, e.g. {'APD1': 'PFI0'}. """
+        return {ch: self._ni_channel_mapping[ch] for ch in self._input_channel_units}
+
+    def target_voltages(self):
+        """ NI output channel -> voltage of the current target, e.g. {'ao0': 1.2, 'ao1': 0.4}. """
+        return self._voltages(self._target_pos)
+
+    def _own_axes(self):
+        return list(self.constraints.axes)
 
     # start and stop scan are invoked by name (QMetaObject.invokeMethod): keep them as slots of this class
     @QtCore.Slot()

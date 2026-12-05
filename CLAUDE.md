@@ -40,9 +40,14 @@ network, telnet console port 7230). NI ao0 -> ANC300 axis 1 DC-IN (x), ao1 -> ax
 are the only protection. `hardware/bocquellab/attocube_anc300.py` switches the axes (GND on activation and
 deactivation), `hardware/bocquellab/attocube_ni_scanning_probe_interfuse.py` (config name `ni_scanner`) sets ao0/ao1 to
 0 V before DC-IN goes on, then ramps to the last cursor position (written to
-`%APPDATA%\qudi
-i_scanner_position.json` at every move), and ramps to 0 V before GND. Without its `anc300`
-connector it is a blind scan. `gui/bocquellab/scanning/scannergui.py` keeps the upstream GUI from moving the
+`%APPDATA%\qudi\ni_scanner_position.json` at every move), and ramps to 0 V before GND. Without its `anc300`
+connector it is a blind scan. z: ANSz100 on ANC300 axis 3 in offset mode (no NI output; 0-60 V = 0-24 um, hard
+limit `offset_max_voltage` of `anc300`), driven by `hardware/bocquellab/attocube_xyz_scanner.py` (config name
+`xyz_scanner`, used by `scanning_probe_logic`): delegates x/y to `ni_scanner`, ramps the z offset (2.5 V per 10 ms),
+z-only scans stepped with one short NI frame per point for the APD counts (about 75 ms overhead per point; xz / yz
+refused), z saved in `%APPDATA%\qudi\xyz_scanner_position.json`, ramped to 0 V and grounded on deactivation.
+Grounding needs a normal quit (File -> Quit): killing the qudi process leaves all axes on.
+`gui/bocquellab/scanning/scannergui.py` keeps the upstream GUI from moving the
 scanner to the start of the last scan when it opens. qudi-env
 must stay on PySide6 6.10.3: 6.12 sends the interfuse's queued signals to the wrong method (scans never end), 6.11.x
 and 6.12.0 collapse the GUI value fields.

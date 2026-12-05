@@ -1,8 +1,9 @@
 # -*- coding: utf-8 -*-
 """
-Qudi hardware module for the attocube ANC300 piezo controller with ANM200 scanner modules, used to switch the
-scanner axes between GND and DC-IN (the NI card drives the DC-IN inputs, see
-bocquellab/attocube_ni_scanning_probe_interfuse.py). Standard console over Ethernet (telnet port 7230).
+Qudi hardware module for the attocube ANC300 piezo controller with ANM200 scanner modules: switches scanner axes
+between GND and DC-IN (the NI card drives the DC-IN inputs, see bocquellab/attocube_ni_scanning_probe_interfuse.py)
+and sets the offset voltage of axes driven by the ANC300 itself (z, see bocquellab/attocube_xyz_scanner.py).
+Standard console over Ethernet (telnet port 7230).
 
 Copyright (c) 2021, the qudi developers. See the AUTHORS.md file at the top-level directory of this
 distribution and on <https://github.com/Ulm-IQO/qudi-iqo-modules/>
@@ -26,6 +27,7 @@ __all__ = ['AttocubeANC300']
 import re
 import socket
 import time
+from contextlib import contextmanager
 from typing import Dict, Iterable, List, Optional
 
 from qudi.core.configoption import ConfigOption
@@ -34,7 +36,7 @@ from qudi.util.mutex import Mutex
 
 
 class AttocubeANC300(Base):
-    """ attocube ANC300: switches ANM200 scanner axes between GND and DC-IN.
+    """ attocube ANC300: switches ANM200 scanner axes between GND and DC-IN, or drives them in offset mode.
 
     Plain TCP socket to the standard console (port 7230, password, CR+LF, every answer ends with "OK" or
     "ERROR"); the console sends telnet negotiation bytes and an unterminated password prompt, so it is not
@@ -45,7 +47,11 @@ class AttocubeANC300(Base):
     interfuse once the NI output is at the start of its range. Only ANM200 modules are accepted (DC-IN gain 15;
     the ANC300 voltage limits do NOT apply to DC-IN, the NI output range is the only protection).
 
-    Console: anc300.axis_states(), anc300.ground(), anc300.enable_dc_in()
+    Offset axes (listed in offset_max_voltage) never get DC-IN: enable_offset() sets the offset to 0 V while the
+    axis is grounded, then switches it to offset mode; set_offset() / offset_session() refuse any voltage outside
+    0 .. offset_max_voltage (never clipped). Grounding also sets their offset back to 0 V.
+
+    Console: anc300.axis_states(), anc300.ground(), anc300.enable_dc_in(), anc300.get_offset('z')
 
     Example config for copy-paste:
 
@@ -53,7 +59,8 @@ class AttocubeANC300(Base):
         module.Class: 'bocquellab.attocube_anc300.AttocubeANC300'
         options:
             address: '192.168.0.5'
-            axes: {x: 1, y: 2}  # scanner axis name -> ANC300 axis number (ANM200 only)
+            axes: {x: 1, y: 2, z: 3}  # scanner axis name -> ANC300 axis number (ANM200 only)
+            offset_max_voltage: {z: 60.0}  # axes driven in offset mode -> hard limit in V; others are DC-IN axes
             port: 7230  # optional
             password: '123456'  # optional, ANC300 default
             timeout: 2.0  # optional, s
@@ -64,6 +71,7 @@ class AttocubeANC300(Base):
     _port = ConfigOption(name='port', default=7230)
     _password = ConfigOption(name='password', default='123456')
     _timeout = ConfigOption(name='timeout', default=2.0)
+    _offset_max_config = ConfigOption(name='offset_max_voltage', default=dict())
 
     _MODULE_TYPE = 'ANM200'
     _IAC = re.compile(rb'\xff[\xfb-\xfe].|\xff[\xf0-\xfa]')  # telnet negotiation sequences
@@ -82,7 +90,14 @@ class AttocubeANC300(Base):
             raise ValueError('No axis configured in "axes".')
         if len(set(axes.values())) != len(axes):
             raise ValueError(f'Two scanner axes on the same ANC300 axis: {axes}')
+        offset_max = {str(name): float(v) for name, v in dict(self._offset_max_config).items()}
+        unknown = [name for name in offset_max if name not in axes]
+        if unknown:
+            raise ValueError(f'offset_max_voltage axes {unknown} are not in "axes" {axes}.')
+        if any(not 0 < v <= 150 for v in offset_max.values()):
+            raise ValueError(f'offset_max_voltage must be in (0, 150] V: {offset_max}')
         self._axes = axes
+        self._offset_max = offset_max
         with self._lock:
             with self._session() as ask:
                 self.controller_serial = self._value(ask('getcser'))
@@ -121,11 +136,22 @@ class AttocubeANC300(Base):
                 self._ground(ask, numbers)
         self.log.info(f'ANC300 axes {numbers} in GND.')
 
+    @property
+    def offset_axes(self) -> Dict[str, float]:
+        """ Axes driven in offset mode -> maximum offset voltage (V). """
+        return dict(self._offset_max)
+
     def enable_dc_in(self, axes: Optional[Iterable[str]] = None) -> None:
-        """ Connect the given (default: all configured) axes to their DC-IN input: mode inp, AC-IN off, DC-IN on.
+        """ Connect the given (default: all DC-IN) axes to their DC-IN input: mode inp, AC-IN off, DC-IN on.
         The voltage at DC-IN (times 15) appears at the piezo at once: set the NI output first.
         Every axis is read back; on any failure all configured axes go back to GND and RuntimeError is raised.
         """
+        if axes is None:
+            axes = [a for a in self._axes if a not in self._offset_max]
+        axes = list(axes)
+        refused = [a for a in axes if a in self._offset_max]
+        if refused:
+            raise ValueError(f'ANC300 axes {refused} are offset axes; DC-IN refused.')
         numbers = self._numbers(axes)
         with self._lock:
             with self._session() as ask:
@@ -143,6 +169,62 @@ class AttocubeANC300(Base):
                     raise
         self.log.info(f'ANC300 axes {numbers} in INP with DC-IN on.')
 
+    def enable_offset(self, axis: str) -> None:
+        """ Offset mode at 0 V: GND, DC-IN and AC-IN off, offset 0 V, then mode off; read back.
+        On any failure the axis goes back to GND and RuntimeError is raised.
+        """
+        number = self._offset_number(axis)
+        with self._lock:
+            with self._session() as ask:
+                try:
+                    self._ground(ask, [number])
+                    ask(f'setaci {number} off')
+                    ask(f'setm {number} off')
+                    mode = self._value(ask(f'getm {number}'))
+                    offset = self._voltage(ask(f'geta {number}'))
+                    if mode != 'off' or abs(offset) > 0.01:
+                        raise RuntimeError(f'ANC300 axis {number} did not switch to offset mode at 0 V: '
+                                           f'mode {mode}, offset {offset} V')
+                except Exception:
+                    self._ground(ask, [number])
+                    raise
+        self.log.info(f'ANC300 axis {number} ({axis}) in offset mode at 0 V.')
+
+    def get_offset(self, axis: str) -> float:
+        """ Offset voltage (V) set on the axis. """
+        number = self._offset_number(axis)
+        with self._lock:
+            with self._session() as ask:
+                return self._voltage(ask(f'geta {number}'))
+
+    def set_offset(self, axis: str, voltage: float) -> None:
+        """ Set the offset voltage (V) of an axis in offset mode; refused outside 0 .. offset_max_voltage. """
+        with self.offset_session(axis) as set_voltage:
+            set_voltage(voltage)
+
+    @contextmanager
+    def offset_session(self, axis: str):
+        """ Keep one console session open (about 1 ms per command instead of 30 ms per session) and yield
+        set_voltage(V) for this axis. Checks once that the axis is in offset mode; every voltage is checked against
+        0 .. offset_max_voltage and refused (ValueError), never clipped. Holds the module lock while open.
+        """
+        number = self._offset_number(axis)
+        limit = self._offset_max[axis]
+        with self._lock:
+            with self._session() as ask:
+                mode = self._value(ask(f'getm {number}'))
+                if mode != 'off':
+                    raise RuntimeError(f'ANC300 axis {number} ({axis}) is in mode "{mode}", not offset mode.')
+
+                def set_voltage(voltage: float) -> None:
+                    voltage = float(voltage)
+                    if not 0.0 <= voltage <= limit:
+                        raise ValueError(f'Offset {voltage} V for ANC300 axis {number} ({axis}) outside 0 .. '
+                                         f'{limit} V; refused.')
+                    ask(f'seta {number} {voltage:.6f}')
+
+                yield set_voltage
+
     # ---------------------------------------------------------------- helpers
     def _numbers(self, axes: Optional[Iterable[str]]) -> List[int]:
         if axes is None:
@@ -152,10 +234,23 @@ class AttocubeANC300(Base):
             raise ValueError(f'Unknown ANC300 axes {unknown}. Configured: {list(self._axes)}')
         return [self._axes[a] for a in axes]
 
+    def _offset_number(self, axis: str) -> int:
+        if axis not in self._offset_max:
+            raise ValueError(f'ANC300 axis "{axis}" is not an offset axis. Offset axes: {list(self._offset_max)}')
+        return self._axes[axis]
+
     def _ground(self, ask, numbers: Iterable[int]) -> None:
+        offset_numbers = {self._axes[a] for a in self._offset_max}
         for number in numbers:
             ask(f'setm {number} gnd')  # disconnects the output first
             ask(f'setdci {number} off')
+            if number in offset_numbers:
+                ask(f'seta {number} 0')  # offset mode restarts at 0 V
+
+    @staticmethod
+    def _voltage(lines: List[str]) -> float:
+        """ 'voltage = 1.234000 V' -> 1.234 """
+        return float(AttocubeANC300._value(lines).split()[0])
 
     def _read_axis(self, ask, number: int) -> Dict[str, str]:
         return {'mode': self._value(ask(f'getm {number}')),
