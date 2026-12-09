@@ -2,7 +2,8 @@
 """
 Qudi scanner module for the confocal scan in x, y and z: x and y come from the NI scanning probe interfuse
 (attocube scanners on ANC300 DC-IN, see bocquellab/attocube_ni_scanning_probe_interfuse.py), z is an attocube
-ANSz100 scanner driven by the ANC300 itself in offset mode (no NI output), stepped point by point.
+ANSz100 scanner driven by the ANC300 itself in offset mode (no NI output), stepped point by point (z scans) or line by
+line (xz / yz scans).
 
 Copyright (c) 2021, the qudi developers. See the AUTHORS.md file at the top-level directory of this
 distribution and on <https://github.com/Ulm-IQO/qudi-iqo-modules/>
@@ -52,7 +53,14 @@ class AttocubeXYZScanner(ScanningProbeInterface):
     - z scans: only z alone (1D z scan, the optimizer z step). For every point: set z, count one short NI frame
       (z_samples_per_point samples at z_samples_per_point x frequency; the first sample is dropped as settling
       time) with x / y held at their voltages, mean in c/s. Then z returns to its start position. Expect about
-      1/frequency + 30 ms per point. xz / yz scans are refused (configure_scan raises).
+      1/frequency + 30 ms per point.
+    - xz / yz scans (x or y fast, z slow; z as the fast axis is refused): for every line z is set on the ANC300, then
+      the xy interfuse runs a normal 1D line scan of the fast axis (forward and back, with the other xy axis held at
+      its target). The fast axis waits at the line start between lines. Back scan settings (resolution) are passed
+      on.
+    - End of a z / xz / yz scan (or stop): the scanner stays where the scan ended (return_after_scan: False, default:
+      z at the last point / line, the fast axis at the line start where the back line ends); with
+      return_after_scan: True z ramps back and the fast axis moves back to the positions before the scan.
     - z safety: on activation the z axis is switched to offset mode at 0 V (ANC300 grounds it first), then ramped
       to the position saved at the last move (restore_z_position) or to the range start. On deactivation (also when
       qudi closes) z ramps to 0 V and is grounded. z voltage = linear map of z_position_range onto z_voltage_range;
@@ -76,6 +84,7 @@ class AttocubeXYZScanner(ScanningProbeInterface):
             z_max_move_velocity: 100e-6  # optional, m/s
             z_samples_per_point: 10  # optional
             restore_z_position: True  # optional
+            return_after_scan: False  # optional, see above (x / y scans: option of the xy interfuse)
     """
 
     _threaded = True
@@ -91,6 +100,7 @@ class AttocubeXYZScanner(ScanningProbeInterface):
     _z_max_move_velocity = ConfigOption(name='z_max_move_velocity', default=100e-6)
     _z_samples_per_point = ConfigOption(name='z_samples_per_point', default=10)
     _restore_z_position = ConfigOption(name='restore_z_position', default=True)
+    _return_after_scan = ConfigOption(name='return_after_scan', default=False)
 
     _Z = 'z'
     _RAMP_STEP_TIME = 0.01  # s between two z ramp steps
@@ -100,13 +110,19 @@ class AttocubeXYZScanner(ScanningProbeInterface):
         self._z_lock = Mutex()
         self._data_lock = Mutex()
         self._constraints: Optional[ScanConstraints] = None
-        self._mode = None  # 'xy' or 'z': kind of the configured scan
+        self._mode = None  # 'xy', 'z' or 'line' (x / y fast, z slow): kind of the configured scan
         self._z_target = 0.0
         self._z_voltage = 0.0  # voltage last written to the ANC300
         self._z_scan_data: Optional[ScanData] = None
         self._z_scan = None  # state of a running z scan
         self._xy_poll_timer = None
         self._z_step_timer = None
+        self._line_settings: Optional[ScanSettings] = None  # configured xz / yz scan
+        self._line_back_settings: Optional[ScanSettings] = None
+        self._line_back_data: Optional[ScanData] = None
+        self._line_scan = None  # state of a running xz / yz scan
+        self._line_timer = None
+        self._line_poll_timer = None
 
     # ---------------------------------------------------------------- module lifecycle
     def on_activate(self):
@@ -129,6 +145,12 @@ class AttocubeXYZScanner(ScanningProbeInterface):
         self._z_step_timer = QtCore.QTimer(parent=self)
         self._z_step_timer.setSingleShot(True)
         self._z_step_timer.timeout.connect(self._z_scan_step)
+        self._line_timer = QtCore.QTimer(parent=self)
+        self._line_timer.setSingleShot(True)
+        self._line_timer.timeout.connect(self._line_scan_step)
+        self._line_poll_timer = QtCore.QTimer(parent=self)
+        self._line_poll_timer.setInterval(20)
+        self._line_poll_timer.timeout.connect(self._line_scan_poll)
 
         anc.enable_offset(self._Z)
         self._z_voltage = 0.0
@@ -156,7 +178,7 @@ class AttocubeXYZScanner(ScanningProbeInterface):
             self.log.exception('Ramp of z to 0 V failed; grounding anyway.')
         finally:
             self._ground_z()
-            for timer in (self._xy_poll_timer, self._z_step_timer):
+            for timer in (self._xy_poll_timer, self._z_step_timer, self._line_timer, self._line_poll_timer):
                 if timer is not None:
                     timer.stop()
 
@@ -170,7 +192,7 @@ class AttocubeXYZScanner(ScanningProbeInterface):
 
     @property
     def scan_settings(self) -> Optional[ScanSettings]:
-        if self._mode == 'z':
+        if self._mode in ('z', 'line'):
             with self._data_lock:
                 return None if self._z_scan_data is None else self._z_scan_data.settings
         return self._xy_scanner().scan_settings
@@ -179,6 +201,11 @@ class AttocubeXYZScanner(ScanningProbeInterface):
     def back_scan_settings(self) -> Optional[ScanSettings]:
         if self._mode == 'z':
             return None
+        if self._mode == 'line':
+            with self._data_lock:
+                if self._line_back_data is not None:
+                    return self._line_back_data.settings
+                return self._line_back_settings
         return self._xy_scanner().back_scan_settings
 
     def configure_scan(self, settings: ScanSettings) -> None:
@@ -186,12 +213,22 @@ class AttocubeXYZScanner(ScanningProbeInterface):
             raise RuntimeError('Unable to configure a scan while a scan is running.')
         self._constraints.check_settings(settings)
         if self._Z in settings.axes:
-            if tuple(settings.axes) != (self._Z,):
-                raise ValueError('z is set by the ANC300 point by point and can only be scanned alone (1D z scan, '
-                                 'optimizer z step). xz / yz scans are not supported.')
-            with self._data_lock:
-                self._z_scan_data = ScanData.from_constraints(settings, self._constraints)
-            self._mode = 'z'
+            axes = tuple(settings.axes)
+            if axes == (self._Z,):
+                with self._data_lock:
+                    self._z_scan_data = ScanData.from_constraints(settings, self._constraints)
+                    self._line_back_data = None
+                self._mode = 'z'
+            elif len(axes) == 2 and axes[1] == self._Z:
+                with self._data_lock:
+                    self._z_scan_data = ScanData.from_constraints(settings, self._constraints)
+                    self._line_back_data = None
+                self._line_settings = settings
+                self._line_back_settings = None
+                self._mode = 'line'
+            else:
+                raise ValueError(f'z is set by the ANC300 and can only be the slow axis of a 2D scan (xz, yz) or '
+                                 f'scanned alone; scan axes {axes} refused.')
         else:
             self._xy_scanner().configure_scan(settings)
             self._mode = 'xy'
@@ -199,6 +236,12 @@ class AttocubeXYZScanner(ScanningProbeInterface):
     def configure_back_scan(self, settings: ScanSettings) -> None:
         if self._mode == 'z':
             # the logic sends back scan settings whenever the optimizer runs; a z scan has no back scan: ignore them
+            return
+        if self._mode == 'line':
+            if self.module_state() != 'idle':
+                raise RuntimeError('Unable to configure a back scan while a scan is running.')
+            self._constraints.check_back_scan_settings(settings, self._line_settings)
+            self._line_back_settings = settings
             return
         self._xy_scanner().configure_back_scan(settings)
 
@@ -260,7 +303,7 @@ class AttocubeXYZScanner(ScanningProbeInterface):
             self._stop_scan()
 
     def get_scan_data(self) -> Optional[ScanData]:
-        if self._mode == 'z':
+        if self._mode in ('z', 'line'):
             with self._data_lock:
                 return None if self._z_scan_data is None else self._z_scan_data.copy()
         return self._xy_scanner().get_scan_data()
@@ -268,6 +311,9 @@ class AttocubeXYZScanner(ScanningProbeInterface):
     def get_back_scan_data(self) -> Optional[ScanData]:
         if self._mode == 'z':
             return None
+        if self._mode == 'line':
+            with self._data_lock:
+                return None if self._line_back_data is None else self._line_back_data.copy()
         return self._xy_scanner().get_back_scan_data()
 
     def emergency_stop(self):
@@ -296,6 +342,15 @@ class AttocubeXYZScanner(ScanningProbeInterface):
                 self._finish_z_scan()
                 return
             self._z_step_timer.start(0)
+        elif self._mode == 'line':
+            self.module_state.lock()
+            try:
+                self._prepare_line_scan()
+            except Exception:
+                self.log.exception('Could not start the xz / yz scan.')
+                self._finish_line_scan()
+                return
+            self._line_timer.start(0)
         else:
             self.log.error('No scan configured.')
 
@@ -303,6 +358,9 @@ class AttocubeXYZScanner(ScanningProbeInterface):
     def _stop_scan(self):
         if self._mode == 'z' and self._z_scan is not None:
             self._finish_z_scan()
+            return
+        if self._mode == 'line' and self._line_scan is not None:
+            self._finish_line_scan()
             return
         self._xy_poll_timer.stop()
         try:
@@ -398,12 +456,144 @@ class AttocubeXYZScanner(ScanningProbeInterface):
             self.log.exception('Could not stop the NI frame.')
         if scan is not None:
             try:
-                self._ramp_z(scan['start_target'], scan['set_voltage'], self._z_max_move_velocity)
+                if self._return_after_scan:
+                    self._ramp_z(scan['start_target'], scan['set_voltage'], self._z_max_move_velocity)
             except Exception:
                 self.log.exception('Could not move z back to its position before the scan.')
             finally:
                 scan['stack'].close()
                 self._save_z_position('after z scan')
+        if self.module_state() == 'locked':
+            self.module_state.unlock()
+
+    # ---------------------------------------------------------------- xz / yz scans (module thread)
+    def _prepare_line_scan(self):
+        """ Data arrays, fast axis to the line start, z to the first line (z lock and offset session kept open). """
+        settings = self._line_settings
+        fast = settings.axes[0]
+        xy = self._xy_scanner()
+        line = ScanSettings(channels=settings.channels, axes=(fast,), range=(settings.range[0],),
+                            resolution=(settings.resolution[0],), frequency=settings.frequency)
+        xy.configure_scan(line)
+        line = xy.scan_settings  # as clipped by the interfuse
+        back_line = None
+        if self._line_back_settings is not None:
+            back = self._line_back_settings
+            back_line = ScanSettings(channels=settings.channels, axes=(fast,), range=line.range,
+                                     resolution=(back.resolution[0],), frequency=back.frequency)
+            xy.configure_back_scan(back_line)
+        back_resolution = xy.back_scan_settings.resolution[0]
+        back_settings = ScanSettings(channels=settings.channels, axes=settings.axes, range=settings.range,
+                                     resolution=(back_resolution, settings.resolution[1]),
+                                     frequency=xy.back_scan_settings.frequency)
+        start_target = self.get_target()
+        with self._data_lock:
+            data = self._z_scan_data
+            data.new_scan()
+            data.scanner_target_at_start = dict(start_target)
+            data.data = {ch: np.full(settings.resolution, np.nan) for ch in settings.channels}
+            back_data = ScanData.from_constraints(back_settings, self._constraints)
+            back_data.new_scan()
+            back_data.scanner_target_at_start = dict(start_target)
+            back_data.data = {ch: np.full(back_settings.resolution, np.nan) for ch in settings.channels}
+            self._line_back_data = back_data
+
+        stack = ExitStack()
+        self._line_scan = {'stack': stack, 'set_voltage': None, 'index': 0, 'line': line, 'back_line': back_line,
+                           'z_positions': np.linspace(settings.range[1][0], settings.range[1][1],
+                                                      settings.resolution[1]),
+                           'start_target': start_target}
+        xy.move_absolute({fast: float(line.range[0][0])}, blocking=True)
+        stack.enter_context(self._z_lock)
+        self._line_scan['set_voltage'] = stack.enter_context(self._anc300().offset_session(self._Z))
+        self._ramp_z(self._line_scan['z_positions'][0], self._line_scan['set_voltage'], self._z_max_move_velocity)
+
+    @QtCore.Slot()
+    def _line_scan_step(self):
+        """ Set z of the next line and start the 1D scan of the fast axis on the xy interfuse. """
+        scan = self._line_scan
+        if scan is None:
+            return
+        xy = self._xy_scanner()
+        i = scan['index']
+        try:
+            self._ramp_z(scan['z_positions'][i], scan['set_voltage'], self._z_max_move_velocity)
+            if i > 0:  # the first line was configured in _prepare_line_scan
+                xy.configure_scan(scan['line'])
+                if scan['back_line'] is not None:
+                    xy.configure_back_scan(scan['back_line'])
+            xy.start_scan()
+            if xy.module_state() != 'locked':
+                raise RuntimeError('The xy scanner did not start the line scan (see its log entry).')
+        except Exception:
+            self.log.exception(f'xz / yz scan failed at line {i}.')
+            self._finish_line_scan()
+            return
+        self._line_poll_timer.start()
+
+    @QtCore.Slot()
+    def _line_scan_poll(self):
+        scan = self._line_scan
+        if scan is None:
+            self._line_poll_timer.stop()
+            return
+        xy = self._xy_scanner()
+        if xy.module_state() != 'idle':
+            return
+        self._line_poll_timer.stop()
+        i = scan['index']
+        try:
+            forward = xy.get_scan_data().data
+            backward = xy.get_back_scan_data()
+            backward = None if backward is None else backward.data
+            with self._data_lock:
+                values = self._z_scan_data.data
+                for ch in values:
+                    values[ch][:, i] = forward[ch]
+                self._z_scan_data.data = values
+                if backward is not None and self._line_back_data is not None:
+                    back_values = self._line_back_data.data
+                    for ch in back_values:
+                        back_values[ch][:, i] = backward[ch]
+                    self._line_back_data.data = back_values
+            if any(np.isnan(forward[ch]).any() for ch in forward):
+                raise RuntimeError('The line scan stopped before its end.')
+        except Exception:
+            self.log.exception(f'xz / yz scan failed at line {i}.')
+            self._finish_line_scan()
+            return
+        scan['index'] = i + 1
+        if scan['index'] >= len(scan['z_positions']):
+            self._finish_line_scan()
+        else:
+            self._line_timer.start(0)
+
+    def _finish_line_scan(self):
+        self._line_timer.stop()
+        self._line_poll_timer.stop()
+        scan, self._line_scan = self._line_scan, None
+        xy = self._xy_scanner()
+        try:
+            if xy.module_state() != 'idle':
+                xy.stop_scan()
+        except Exception:
+            self.log.exception('Could not stop the line scan of the xy scanner.')
+        if scan is not None:
+            start = scan['start_target']
+            try:
+                if scan['set_voltage'] is not None and self._return_after_scan:
+                    self._ramp_z(start[self._Z], scan['set_voltage'], self._z_max_move_velocity)
+            except Exception:
+                self.log.exception('Could not move z back to its position before the scan.')
+            finally:
+                scan['stack'].close()
+                self._save_z_position('after xz / yz scan')
+            try:
+                if self._return_after_scan:
+                    fast = scan['line'].axes[0]
+                    xy.move_absolute({fast: start[fast]}, blocking=True)
+            except Exception:
+                self.log.exception('Could not move the fast axis back to its position before the scan.')
         if self.module_state() == 'locked':
             self.module_state.unlock()
 

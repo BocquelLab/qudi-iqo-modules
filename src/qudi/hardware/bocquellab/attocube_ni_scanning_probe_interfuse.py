@@ -51,7 +51,13 @@ class AttocubeNiScanningProbeInterfuse(NiScanningProbeInterfuse):
     grounds them again when it is deactivated itself).
 
     The position is written to %APPDATA%\qudi\<module name>_position.json at every cursor move (target of
-    move_absolute) and on deactivation, so it survives a qudi crash.
+    move_absolute), after every scan and on deactivation, so it survives a qudi crash.
+
+    End of a scan: the scanner stays where the scan frame ended (return_after_scan: False, default); the target
+    becomes that position. Upstream moves back to the target before the scan, and first switches the plain NI
+    outputs back on at their old setpoint, which made the outputs jump to the old position in one step. Here the
+    outputs are switched back on at the voltage the frame ended on (no jump), also with return_after_scan: True
+    (then followed by a ramp at maximum_move_velocity back to the target before the scan).
 
     Without the optional anc300 connector it behaves like the upstream interfuse (blind scan: NI outputs only).
     If qudi crashes, nothing grounds the axes: the ANC300 stays in DC-IN at the last NI voltage.
@@ -75,10 +81,12 @@ class AttocubeNiScanningProbeInterfuse(NiScanningProbeInterfuse):
             maximum_move_velocity: 100e-6
             default_backward_resolution: 50
             restore_position: True  # optional: ramp back to the last saved position after switching DC-IN on
+            return_after_scan: False  # optional: stay where the scan ended (False) or ramp back to the old target
     """
 
     _anc300 = Connector(name='anc300', interface='AttocubeANC300', optional=True)
     _restore_position = ConfigOption(name='restore_position', default=True)
+    _return_after_scan = ConfigOption(name='return_after_scan', default=False)
 
     _RAMP_STEP_TIME = 0.01  # s between two NI output steps of the ramp on deactivation
 
@@ -154,7 +162,45 @@ class AttocubeNiScanningProbeInterfuse(NiScanningProbeInterfuse):
 
     @QtCore.Slot()
     def _stop_scan(self):
+        try:
+            end = self._frame_end_voltages()
+        except Exception:
+            self.log.exception('Could not determine where the scan frame ended.')
+            end = None
+        if end is not None:
+            # the plain NI outputs write their stored setpoint when they are switched on again (upstream: the target
+            # before the scan, a jump): make it the voltage the frame ended on
+            setpoints = getattr(self._ni_ao(), '_setpoints', None)
+            if isinstance(setpoints, dict):
+                setpoints.update(end)
+            else:
+                self.log.warning('Analog output module has no _setpoints: the outputs may jump at the end of the scan.')
+            if not self._return_after_scan and self._stored_target_pos:
+                self._stored_target_pos = self._voltage_dict_to_position_dict(end)
         super()._stop_scan()
+        if self._anc300() is not None:
+            self._save_position(self._target_pos, 'after scan')
+
+    def _init_ni_scan_arrays(self, settings, back_settings):
+        voltages = super()._init_ni_scan_arrays(settings, back_settings)
+        self._frame_voltages = {ch: np.array(v, dtype=float) for ch, v in voltages.items()}
+        return voltages
+
+    def _frame_end_voltages(self):
+        """ NI output channel -> voltage of the last frame sample output so far; None if no frame was started. """
+        frame = getattr(self, '_frame_voltages', None)
+        container = getattr(self, 'raw_data_container', None)
+        if not frame or container is None:
+            return None
+        n = int(container.number_of_non_nan_values)
+        io = self._ni_finite_sampling_io()
+        if io.is_running:
+            n += int(io.samples_in_buffer)
+        if n <= 0:
+            return None
+        length = len(next(iter(frame.values())))
+        index = min(n, length) - 1
+        return {ch: float(v[index]) for ch, v in frame.items()}
 
     # ---------------------------------------------------------------- helpers
     def _position_to_restore(self):

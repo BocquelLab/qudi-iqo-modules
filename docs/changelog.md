@@ -47,6 +47,9 @@
 - Added `hardware.bocquellab.attocube_anc300.AttocubeANC300`: switches attocube ANC300 / ANM200 scanner axes between GND and DC-IN over the Ethernet console (GND on activation and deactivation, DC-IN read back)
 - Added `hardware.bocquellab.attocube_ni_scanning_probe_interfuse.AttocubeNiScanningProbeInterfuse`: NI scanning probe interfuse that sets the NI outputs to the range start before switching the ANC300 to DC-IN, and ramps them to the range start before grounding on deactivation; restores the last cursor position (saved to a file at every move, survives a crash) after switching DC-IN on (`restore_position`)
 - Added `hardware.bocquellab.attocube_xyz_scanner.AttocubeXYZScanner`: scanning probe hardware with the NI-driven x/y axes plus a z axis on an ANC300 axis in offset mode (focus, optimizer z, stepped z scans counted with the NI card); `AttocubeANC300` gained offset mode (`offset_max_voltage`, `enable_offset`, `offset_session`, voltages outside the limit refused)
+- `AttocubeXYZScanner`: xz / yz scans with z as the slow axis (one NI line per z step, forward and back data)
+- `AttocubeNiScanningProbeInterfuse`, `AttocubeXYZScanner`: the scanner stays at the last scanned point after a scan (new option `return_after_scan`, default `False`); the NI outputs no longer jump back to the pre-scan voltage when the scan frame ends
+- `gui.bocquellab.scanning.scannergui.BocquelLabScannerGui`: Forward / Backward image selector per scan dock, no scanner move when a scan ends or the history is restored
 - Added `gui.bocquellab.scanning.scannergui.BocquelLabScannerGui`: upstream scanner GUI that reloads the last scan images at start-up without moving the scanner
 
 ### Other

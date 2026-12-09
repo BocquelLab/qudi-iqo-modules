@@ -44,11 +44,18 @@ deactivation), `hardware/bocquellab/attocube_ni_scanning_probe_interfuse.py` (co
 connector it is a blind scan. z: ANSz100 on ANC300 axis 3 in offset mode (no NI output; 0-60 V = 0-24 um, hard
 limit `offset_max_voltage` of `anc300`), driven by `hardware/bocquellab/attocube_xyz_scanner.py` (config name
 `xyz_scanner`, used by `scanning_probe_logic`): delegates x/y to `ni_scanner`, ramps the z offset (2.5 V per 10 ms),
-z-only scans stepped with one short NI frame per point for the APD counts (about 75 ms overhead per point; xz / yz
-refused), z saved in `%APPDATA%\qudi\xyz_scanner_position.json`, ramped to 0 V and grounded on deactivation.
+z-only scans stepped with one short NI frame per point for the APD counts (about 75 ms overhead per point); xz / yz
+scans with z as the slow axis (one NI line per z step, forward and back lines recorded; z-x / z-y refused), z saved
+in `%APPDATA%\qudi\xyz_scanner_position.json`, ramped to 0 V and grounded on deactivation.
 Grounding needs a normal quit (File -> Quit): killing the qudi process leaves all axes on.
-`gui/bocquellab/scanning/scannergui.py` keeps the upstream GUI from moving the
-scanner to the start of the last scan when it opens. qudi-env
+After a scan all axes stay at the last scanned point (`return_after_scan: False`, option of both `ni_scanner` and
+`xyz_scanner`); the interfuse sets the NI AO setpoints to the frame's end voltages so that re-enabling the AO
+channels does not jump back to the pre-scan voltage. `gui/bocquellab/scanning/scannergui.py` keeps the upstream GUI
+from moving the scanner by itself (no move to the start of the last scan on opening or when a scan ends), adds a
+Forward / Backward image selector per scan dock (back data mirrored to the forward orientation; saved back scans
+need `save_back_scan_data: True` of `scanning_data_logic`, file names with "back", not mirrored), and
+`default_position_unit_prefix: 'u'` makes unitless numbers in the target / range fields um. Verified on the setup
+2026-12-09. qudi-env
 must stay on PySide6 6.10.3: 6.12 sends the interfuse's queued signals to the wrong method (scans never end), 6.11.x
 and 6.12.0 collapse the GUI value fields.
 
