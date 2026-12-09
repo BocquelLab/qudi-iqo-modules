@@ -107,7 +107,12 @@ Rules:
   `pip install qickdawg` with dependencies (it pins `qick==0.2.302` from PyPI and would replace the editable
   qick). Other packages added to `qudi-env` for this: `Pyro4`, `serpent`, `tqdm`, `itemattribute`.
 - Never change anything on the board: its qick, firmware (`qick-dawg/firmware/photon_counting/qick_4x2.bit`)
-  or start-up scripts (`RFSoC-NV/startup/`).
+  or start-up scripts (`RFSoC-NV/startup/`). One exception, made at the user's request on 2026-12-09:
+  `/home/xilinx/startup.sh` now gives the Pyro4 name server the Ethernet address 192.168.0.x (waits up to 90 s)
+  instead of the 2nd address of `hostname --all-ip-addresses`, which was often 192.168.3.1 (USB) when the PC's
+  DHCP answer came after the script (~32 s after boot) -> "No QICK board found at 192.168.0.2:8888". Original
+  on the board as `startup.sh.orig-2026-12-09`, note `STARTUP_MODIFIED.txt`; details and revert in
+  `RFSoC-NV/startup/README.md`.
 - Do not copy qick / qick-dawg / RFSoC-NV code into this repo. Board client and simulator code goes into
   `RFSoC-NV` (new files only, existing files stay untouched); this repo only holds thin qudi adapters in
   `src/qudi/hardware/bocquellab/rfsoc_*.py` that import `rfsoc_nv`, `qick`, `qickdawg` inside `on_activate`.
