@@ -416,6 +416,51 @@ class Cobolt06Laser(SimpleLaserInterface):
         with self._lock:
             return self._query('STATe?')
 
+    def get_modulation_settings(self):
+        """ @return dict: run_mode (str), digital / analog power modulation enabled (bool), modulation_power (W,
+        ON level of the digital power modulation), constant_power (W, setpoint of the constant power mode)
+        """
+        with self._lock:
+            return {
+                'run_mode': self._query('LASer:RUNMode?'),
+                'digital': self._query('LASer:PowerModulation:DIGital:ENAbled?') == '1',
+                'analog': self._query('LASer:PowerModulation:ANAlog:ENAbled?') == '1',
+                'modulation_power': self._query_float('LASer:PowerModulation:POWer:SETPoint?') / 1e3,  # mW
+                'constant_power': self._call(self._laser.get_power_setpoint) / 1e3,  # mW
+            }
+
+    def set_digital_power_modulation(self, power=None):
+        """ Digital power modulation: run mode PowerModulation, digital input (SMB on the laser head, high above
+        about 2 V) enabled, analog input disabled. The laser then emits only while the digital input is high.
+        The constant power setpoint is kept for set_constant_power_mode().
+        @param float power: ON level in W within get_power_range(); None keeps the present ON level
+        """
+        if power is not None:
+            power = float(power)
+            self._check_range(power, self._power_range, 'Modulation power', 'W')
+        with self._lock:
+            if power is not None:
+                self._check_ok(self._query(f'LASer:PowerModulation:POWer:SETPoint {power * 1e3:.3f}'),
+                               f'set modulation power to {power} W')
+            self._check_ok(self._query('LASer:PowerModulation:ANAlog:ENAbled 0'), 'disable analog modulation')
+            self._check_ok(self._query('LASer:PowerModulation:DIGital:ENAbled 1'), 'enable digital modulation')
+            self._check_ok(self._query('LASer:RUNMode PowerModulation'), 'set run mode PowerModulation')
+            on_level = self._query_float('LASer:PowerModulation:POWer:SETPoint?')
+        self.log.info(f'Cobolt laser in digital power modulation: emits {on_level:.1f} mW while the digital '
+                      f'modulation input is high, nothing while it is low.')
+
+    def set_constant_power_mode(self):
+        """ Back to the constant power run mode at its own setpoint (unlike set_control_mode, the setpoint is not
+        matched to the present output, which reads about 0 in modulation while the input is low).
+        """
+        with self._lock:
+            run_mode = self._query('LASer:RUNMode?')
+            if run_mode.lower() == 'constantpower':
+                return
+            self._check_ok(self._query('LASer:RUNMode ConstantPower'), 'set run mode ConstantPower')
+            setpoint = self._call(self._laser.get_power_setpoint)
+        self.log.info(f'Cobolt laser run mode changed from {run_mode} to ConstantPower, setpoint {setpoint:.1f} mW.')
+
     # ---------------------------------------------------------------- activation helpers
     def _read_limits(self):
         """ Setpoint limits: the stricter of the factory limits and the max_power / max_current options. """

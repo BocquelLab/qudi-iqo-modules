@@ -234,7 +234,8 @@ class RFSoCPulser(PulserInterface):
                 return 0
             try:
                 if not self._loaded:
-                    raise RuntimeError('No waveform loaded.')
+                    raise RuntimeError('No waveform loaded. In the pulsed GUI: "Sample & Load" the ensemble first '
+                                       '(an ensemble sampled again after loading must be loaded again).')
                 self._compile(self._loaded, need_microwave=True)
                 board = self._board()
                 board.claim(self.module_name)  # BoardBusyError if another RFSoC module is using the board
@@ -375,6 +376,12 @@ class RFSoCPulser(PulserInterface):
         @return (int, list): number of samples written (-1 on error), names of the written waveforms
         """
         with self._lock:
+            if self._status == 1 and f'{name}_ch1' == self._loaded:
+                # Rewriting would unload it (it has to be loaded again), but loading is refused while the
+                # measurement runs: the next start would then find no waveform loaded.
+                self.log.error(f'Waveform "{name}_ch1" is playing: stop the pulsed measurement before sampling '
+                               f'"{name}" again.')
+                return -1, list()
             if analog_samples:
                 self.log.error('The RFSoC pulser has no analog channels. Use a digital channel for the microwave.')
                 return -1, list()

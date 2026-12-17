@@ -2,7 +2,8 @@
 
 """
 BocquelLab copy of qudi's laser GUI (qudi.gui.laser.laser_gui): no power / current sliders, measured power
-and current shown as labelled text, setpoint boxes refreshed after a control-mode change.
+and current shown as labelled text, setpoint boxes refreshed after a control-mode change, and with
+bocquellab.laser_logic.BocquelLabLaserLogic a "Run Mode" box (constant / digital modulation, ON power).
 
 Copyright (c) 2021, the qudi developers. See the AUTHORS.md file at the top-level directory of this
 distribution and on <https://github.com/Ulm-IQO/qudi-iqo-modules/>
@@ -164,10 +165,13 @@ class BocquelLabLaserGui(GuiBase):
     sigControlModeChanged = QtCore.Signal(object)
     sigPowerChanged = QtCore.Signal(float, object)
     sigCurrentChanged = QtCore.Signal(float, object)
+    sigDigitalModulation = QtCore.Signal(object)  # ON power in W
+    sigConstantMode = QtCore.Signal()
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
 
+        self._has_modulation = False
         self._mw = None
         self.control_dock_widget = None
         self.output_graph_dock_widget = None
@@ -268,6 +272,19 @@ class BocquelLabLaserGui(GuiBase):
         logic.sigDataChanged.connect(self._data_updated, QtCore.Qt.ConnectionType.QueuedConnection)
         logic.sigPollingStatusChanged.connect(self.polling_toggled, QtCore.Qt.ConnectionType.QueuedConnection)
 
+        # Run mode (BocquelLabLaserLogic with a laser that has a digital modulation input)
+        self._has_modulation = bool(getattr(logic, 'has_modulation', False))
+        if self._has_modulation:
+            dock = self.control_dock_widget
+            dock.modulation_power_spinbox.setRange(*logic.power_range)
+            dock.run_mode_group_box.setVisible(True)
+            self._modulation_updated(logic.modulation_settings)
+            dock.sigRunModeChanged.connect(self._run_mode_clicked)
+            dock.modulation_power_spinbox.editingFinished.connect(self._modulation_power_edited)
+            self.sigDigitalModulation.connect(logic.set_digital_modulation)
+            self.sigConstantMode.connect(logic.set_constant_power_mode)
+            logic.sigModulationChanged.connect(self._modulation_updated, QtCore.Qt.ConnectionType.QueuedConnection)
+
         logic._initialize_data()
         logic.start_query_loop()
 
@@ -305,6 +322,13 @@ class BocquelLabLaserGui(GuiBase):
         self.sigCurrentChanged.disconnect()
         self.sigPowerChanged.disconnect()
         self.sigControlModeChanged.disconnect()
+        if self._has_modulation:
+            logic.sigModulationChanged.disconnect(self._modulation_updated)
+            self.control_dock_widget.sigRunModeChanged.disconnect()
+            self.control_dock_widget.modulation_power_spinbox.editingFinished.disconnect()
+            self.sigDigitalModulation.disconnect()
+            self.sigConstantMode.disconnect()
+            self._has_modulation = False
 
     def show(self):
         """Make window visible and put it above all other windows.
@@ -362,6 +386,29 @@ class BocquelLabLaserGui(GuiBase):
         self.control_dock_widget.control_power_radio_button.setEnabled(False)
         self.control_dock_widget.power_setpoint_spinbox.setEnabled(False)
         self.sigControlModeChanged.emit(mode)
+
+    @QtCore.Slot(bool)
+    def _run_mode_clicked(self, digital):
+        """ Run mode radio buttons: digital modulation at the ON power of the dock, or constant. The logic's
+        answer (sigModulationChanged) enables the controls again.
+        """
+        self.control_dock_widget.set_run_mode_enabled(False)
+        if digital:
+            self.sigDigitalModulation.emit(self.control_dock_widget.modulation_power_spinbox.value())
+        else:
+            self.sigConstantMode.emit()
+
+    @QtCore.Slot()
+    def _modulation_power_edited(self):
+        """ New ON power: applied at once in digital modulation, otherwise when modulation is selected. """
+        if self.control_dock_widget.run_mode_modulation_radio_button.isChecked():
+            self.control_dock_widget.set_run_mode_enabled(False)
+            self.sigDigitalModulation.emit(self.control_dock_widget.modulation_power_spinbox.value())
+
+    @QtCore.Slot(object)
+    def _modulation_updated(self, settings):
+        logic = self._laser_logic()
+        self.control_dock_widget.set_run_mode(settings, logic.is_digital_modulation(settings))
 
     @QtCore.Slot()
     def _power_setpoint_edited(self):

@@ -700,7 +700,7 @@ class NIXSeriesCounter(FastCounterInterface, DataInStreamInterface):
                 'Call configure() first, or stop_measure() if currently running.')
         # Release instreamer counter resources before arming the fast counter.
         self._ni_stop_tasks()
-        self._start_hardware_and_threads()
+        self._start_or_clean_up(reset_run_state=True)
         self._status = self.STATUS_RUNNING
 
     def stop_measure(self):
@@ -755,8 +755,28 @@ class NIXSeriesCounter(FastCounterInterface, DataInStreamInterface):
                 f'continue_measure() called in invalid state {self._status}. '
                 'Must be paused.')
         self._ni_stop_tasks()
-        self._start_hardware_and_threads()
+        self._start_or_clean_up(reset_run_state=False)  # accumulator preserved
         self._status = self.STATUS_RUNNING
+
+    def _start_or_clean_up(self, reset_run_state):
+        """ _start_hardware_and_threads(); if it fails (typically DAQmx -50103, a counter used by another
+        task), clear the tasks created so far before raising: left reserved, they would block every later
+        start of this module until qudi is restarted. The status is left unchanged.
+        """
+        try:
+            self._start_hardware_and_threads()
+        except Exception as err:
+            try:
+                self._stop_hardware_and_threads()
+                if reset_run_state:
+                    self._reset_run_state()
+            except Exception:
+                self.log.exception('Cleanup after a failed fast counter start failed:')
+            if self._streaming:
+                self._ni_start_tasks()
+            raise RuntimeError(f'Fast counter not started ({err}). An NI counter it needs (ctr0-ctr2) is probably '
+                               f'used by another task: stop the time series and any ODMR scan, then start '
+                               f'again.') from err
 
     def is_gated(self):
         """Return True — this module always operates in gated mode."""
@@ -1583,7 +1603,13 @@ class NIXSeriesCounter(FastCounterInterface, DataInStreamInterface):
     @staticmethod
     def _load_nidaq():
         if os.name == 'nt':
-            return ctypes.windll.nicaiu                        # Windows
+            # The nidaqmx package (scanner, time series, ODMR counter) loads nicai_utf8.dll; once it is in
+            # the process, nicaiu.dll fails to initialise (WinError 1114). Same DAQmx C API; all strings
+            # passed here are ASCII, so UTF-8 and ANSI are identical.
+            try:
+                return ctypes.WinDLL('nicai_utf8')
+            except OSError:
+                return ctypes.WinDLL('nicaiu')
         return ctypes.cdll.LoadLibrary('libnidaqmx.so')         # Linux
 
     def _declare_argtypes(self):

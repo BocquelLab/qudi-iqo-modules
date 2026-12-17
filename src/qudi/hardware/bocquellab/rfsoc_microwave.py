@@ -50,6 +50,10 @@ class RFSoCMicrowave(MicrowaveInterface):
       The calibration is one point (calibration_gain, calibration_power), valid near one frequency: the
       DAC output drops with frequency inside a Nyquist zone. With calibration_measured: False the dBm
       values are NOMINAL (a warning is logged); the gain is what protects the amplifier.
+      power_unit: 'gain' makes every "power" of the MicrowaveInterface (set_cw, configure_scan, cw_power,
+      scan_power, constraints.power_limits) the generator gain itself in DAC units (1 .. gain limit,
+      rounded to an integer); the calibration is then not used. The BocquelLab ODMR logic and GUI show
+      the power as "gain" in that case (power_unit property).
     - max_gain (mandatory): hard limit in DAC units. A power that needs a higher gain is refused
       (ValueError, nothing is sent), never clipped; the power range reported to the logic ends there.
       The limit of the board module applies as well (the lower one wins) and is checked again on the
@@ -64,6 +68,9 @@ class RFSoCMicrowave(MicrowaveInterface):
     - laser_gate_pins: PMOD0 pins held high while the microwave output is on (CW and scan), for a laser
       whose digital modulation input is connected to the RFSoC. Empty (default): all pins stay low, the
       laser has to be on by itself (Cobolt in constant power mode).
+    - Test tone (play_test_tone, for the power calibration logic): one frequency at a raw gain in DAC units,
+      anywhere in 10 MHz .. fs - 10 MHz with the Nyquist zone chosen per frequency (1 below fs/2, 2 above)
+      or given; the laser gate pins are NOT driven. Same gain limit as CW and scans; off() ends it.
 
     Example config for copy-paste:
 
@@ -76,6 +83,7 @@ class RFSoCMicrowave(MicrowaveInterface):
             calibration_gain: 32766  # DAC units
             calibration_power: 0.0  # dBm at calibration_gain. NOT MEASURED: placeholder
             calibration_measured: False  # set True once calibration_power has been measured
+            power_unit: 'dBm'  # optional: 'dBm' (through the calibration) or 'gain' (DAC units)
             laser_gate_pins: []  # optional, e.g. [0] = PMOD0_0 high while the microwave is on
         connect:
             board: rfsoc_board
@@ -90,6 +98,7 @@ class RFSoCMicrowave(MicrowaveInterface):
     _calibration_power = ConfigOption(name='calibration_power', missing='error', constructor=float)
     _calibration_measured = ConfigOption(name='calibration_measured', default=False, constructor=lambda x: bool(x))
     _laser_gate_pins = ConfigOption(name='laser_gate_pins', default=None)
+    _power_unit = ConfigOption(name='power_unit', default='dBm', constructor=lambda x: str(x))
 
     _FULL_SCALE_GAIN = 32766
     _FREQUENCY_MARGIN = 1e6  # Hz, distance kept from the edges of the Nyquist zone
@@ -106,6 +115,10 @@ class RFSoCMicrowave(MicrowaveInterface):
         self._scan_frequencies = None
         self._scan_gain = 1
         self._scan_sample_rate = 0.0
+        self._stepped_cw_class = None
+        self._active_stepper = None  # the SteppedCW playing now (CW / scan or test tone)
+        self._test_steppers = dict()  # Nyquist zone -> SteppedCW without gate pins, for test tones
+        self._test_tone = None  # (frequency Hz, gain, Nyquist zone) while a test tone plays
 
     # ---------------------------------------------------------------- module lifecycle
     def on_activate(self):
@@ -114,6 +127,8 @@ class RFSoCMicrowave(MicrowaveInterface):
         if not 0 < self._calibration_gain <= self._FULL_SCALE_GAIN:
             raise ValueError(f'calibration_gain must be in ]0, {self._FULL_SCALE_GAIN}], '
                              f'got {self._calibration_gain}.')
+        if self._power_unit not in ('dBm', 'gain'):
+            raise ValueError(f"power_unit must be 'dBm' or 'gain', got {self._power_unit!r}.")
         board = self._board()
         from rfsoc_nv import SteppedCW  # lab package: imported here so that qudi starts without it
 
@@ -121,6 +136,10 @@ class RFSoCMicrowave(MicrowaveInterface):
         if self._max_gain > board.max_gain:
             self.log.warning(f'max_gain {self._max_gain:.0f} is above the limit of the board module '
                              f'({board.max_gain:.0f}); the board limit applies.')
+        self._stepped_cw_class = SteppedCW
+        self._test_steppers = dict()
+        self._test_tone = None
+        self._active_stepper = None
         self._stepper = SteppedCW(board.board, gen_ch=self._generator_channel, nqz=self._nyquist_zone,
                                   gate_pins=tuple(self._laser_gate_pins or ()))
         low, high = self._stepper.frequency_limits
@@ -140,8 +159,9 @@ class RFSoCMicrowave(MicrowaveInterface):
 
         self.log.info(f'RFSoC generator {self._generator_channel}, Nyquist zone {self._nyquist_zone}: '
                       f'{self._constraints.min_frequency / 1e6:.1f} .. {self._constraints.max_frequency / 1e6:.1f} '
-                      f'MHz, gain limit {self._gain_limit} = {self._constraints.max_power:+.1f} dBm.')
-        if not self._calibration_measured:
+                      f'MHz, gain limit {self._gain_limit} = {self.power_for_gain(self._gain_limit, dbm=True):+.1f} dBm, '
+                      f'power unit {self._power_unit}.')
+        if not self._calibration_measured and self._power_unit == 'dBm':
             self.log.warning(f'The microwave power calibration of the RFSoC is NOT MEASURED: dBm values are '
                              f'nominal (gain {self._calibration_gain:.0f} taken as '
                              f'{self._calibration_power:+.1f} dBm). The gain limit of {self._gain_limit} is what '
@@ -156,24 +176,41 @@ class RFSoCMicrowave(MicrowaveInterface):
         except Exception:
             self.log.exception('Could not switch the RFSoC microwave output off:')
         self._stepper = None
+        self._test_steppers = dict()
+        self._active_stepper = None
 
     # ---------------------------------------------------------------- power <-> gain
-    def power_for_gain(self, gain):
-        """ Nominal output power in dBm for a generator gain in DAC units. """
+    @property
+    def power_unit(self):
+        """ Unit of every "power" of this module: 'dBm' (through the calibration) or 'gain' (DAC units). """
+        return self._power_unit
+
+    def power_for_gain(self, gain, dbm=False):
+        """ Power for a generator gain in DAC units: nominal dBm, or the gain itself with power_unit 'gain'
+        (dbm=True: always dBm).
+        """
+        if self._power_unit == 'gain' and not dbm:
+            return float(gain)
         return self._calibration_power + 20 * math.log10(gain / self._calibration_gain)
 
+    def _power_text(self, power):
+        return f'gain {float(power):.0f}' if self._power_unit == 'gain' else f'{float(power):+.2f} dBm'
+
     def gain_for_power(self, power):
-        """ Generator gain (DAC units, integer) for a power in dBm. Raises ValueError if the power is
-        outside what the gain limit allows; nothing is clipped.
+        """ Generator gain (DAC units, integer) for a power in dBm (or in DAC units with power_unit 'gain').
+        Raises ValueError if the power is outside what the gain limit allows; nothing is clipped.
         """
-        gain = int(round(self._calibration_gain * 10 ** ((float(power) - self._calibration_power) / 20)))
+        if self._power_unit == 'gain':
+            gain = int(round(float(power)))
+        else:
+            gain = int(round(self._calibration_gain * 10 ** ((float(power) - self._calibration_power) / 20)))
         if gain > self._gain_limit:
-            raise ValueError(f'Power {float(power):+.2f} dBm needs gain {gain}, above the limit of '
-                             f'{self._gain_limit} ({self.power_for_gain(self._gain_limit):+.2f} dBm; max_gain, '
-                             f'protects the amplifier). Nothing was sent.')
+            raise ValueError(f'Power {self._power_text(power)} needs gain {gain}, above the limit of '
+                             f'{self._gain_limit} ({self._power_text(self.power_for_gain(self._gain_limit))}; '
+                             f'max_gain, protects the amplifier). Nothing was sent.')
         if gain < 1:
-            raise ValueError(f'Power {float(power):+.2f} dBm is below the smallest output of the generator '
-                             f'({self.power_for_gain(1):+.2f} dBm at gain 1).')
+            raise ValueError(f'Power {self._power_text(power)} is below the smallest output of the generator '
+                             f'(gain 1).')
         return self._board().check_gain(gain)  # board limit; logs a warning above its warning_gain
 
     # ---------------------------------------------------------------- interface: properties
@@ -188,7 +225,7 @@ class RFSoCMicrowave(MicrowaveInterface):
 
     @property
     def cw_power(self):
-        """ CW power in dBm as the generator plays it (the gain is an integer). """
+        """ CW power in dBm (or DAC units, see power_unit) as the generator plays it (integer gain). """
         with self._lock:
             return self.power_for_gain(self._cw_gain)
 
@@ -243,8 +280,10 @@ class RFSoCMicrowave(MicrowaveInterface):
             if self.module_state() == 'idle':
                 return
             try:
-                self._stepper.stop()
+                (self._active_stepper or self._stepper).stop()
             finally:
+                self._active_stepper = None
+                self._test_tone = None
                 self._board().release(self.module_name)
                 self.module_state.unlock()
 
@@ -259,6 +298,8 @@ class RFSoCMicrowave(MicrowaveInterface):
 
     def cw_on(self):
         with self._lock:
+            if self._test_tone is not None:
+                raise RuntimeError('A test tone (power calibration) is playing: switch it off first.')
             if self.module_state() != 'idle':
                 if self._in_cw_mode:
                     return
@@ -266,7 +307,7 @@ class RFSoCMicrowave(MicrowaveInterface):
             self._switch_on([self._cw_frequency], self._cw_gain)
             self._in_cw_mode = True
             self.log.info(f'RFSoC microwave on: {self._cw_frequency / 1e6:.6f} MHz, gain {self._cw_gain} '
-                          f'({self._nominal()}{self.power_for_gain(self._cw_gain):+.2f} dBm).')
+                          f'({self._nominal()}{self.power_for_gain(self._cw_gain, dbm=True):+.2f} dBm).')
 
     def configure_scan(self, power, frequencies, mode, sample_rate):
         with self._lock:
@@ -281,6 +322,8 @@ class RFSoCMicrowave(MicrowaveInterface):
 
     def start_scan(self):
         with self._lock:
+            if self._test_tone is not None:
+                raise RuntimeError('A test tone (power calibration) is playing: switch it off first.')
             if self.module_state() != 'idle':
                 if not self._in_cw_mode:
                     return
@@ -292,7 +335,7 @@ class RFSoCMicrowave(MicrowaveInterface):
             self.log.info(f'RFSoC microwave scan on: {len(self._scan_frequencies)} points, '
                           f'{self._scan_frequencies.min() / 1e6:.6f} .. {self._scan_frequencies.max() / 1e6:.6f} '
                           f'MHz, gain {self._scan_gain} '
-                          f'({self._nominal()}{self.power_for_gain(self._scan_gain):+.2f} dBm).')
+                          f'({self._nominal()}{self.power_for_gain(self._scan_gain, dbm=True):+.2f} dBm).')
 
     def reset_scan(self):
         """ Back to the first frequency of the list. Raises RuntimeError if the board has not done every
@@ -315,6 +358,73 @@ class RFSoCMicrowave(MicrowaveInterface):
                 raise RuntimeError('Unable to step the frequency scan: no scan running.')
             self._stepper.step()
 
+    # ---------------------------------------------------------------- test tone (power calibration)
+    @property
+    def dac_sample_rate(self):
+        """ Sample rate of the generator's DAC in Hz (Nyquist zone 1: 0 .. fs/2, zone 2: fs/2 .. fs). """
+        return float(self._board().soccfg['gens'][self._generator_channel]['fs']) * 1e6
+
+    @property
+    def is_simulated(self):
+        """ True if the board module runs the simulated board. """
+        return bool(self._board().is_simulated)
+
+    @property
+    def test_tone(self):
+        """ (frequency Hz, gain, Nyquist zone) of the test tone being played, or None. """
+        with self._lock:
+            return self._test_tone
+
+    def play_test_tone(self, frequency, gain, nyquist_zone=None):
+        """ Play one frequency (Hz) at a raw generator gain (DAC units), for power calibrations. Replaces a test
+        tone already playing; refused while the CW output or a scan is on. nyquist_zone None: 1 below fs/2, 2 above.
+        The gain limit applies (ValueError, nothing sent); laser gate pins stay low. Stop with off().
+
+        @return float: the frequency as the generator plays it (Hz)
+        """
+        with self._lock:
+            if self.module_state() != 'idle' and self._test_tone is None:
+                raise RuntimeError('The RFSoC microwave output is on (CW or scan): switch it off first.')
+            gain = int(round(gain))
+            if not 1 <= gain <= self._gain_limit:
+                raise ValueError(f'Test tone gain {gain} outside 1 .. {self._gain_limit} (max_gain). Nothing was sent.')
+            fs = self.dac_sample_rate
+            if not 10e6 <= frequency <= fs - 10e6:
+                raise ValueError(f'Test tone frequency {frequency / 1e6:.3f} MHz outside 10 .. {fs / 1e6 - 10:.1f} MHz.')
+            nqz = int(nyquist_zone) if nyquist_zone else (1 if frequency < fs / 2 else 2)
+            if nqz not in (1, 2):
+                raise ValueError(f'Nyquist zone must be 1 or 2, got {nyquist_zone}.')
+            board = self._board()
+            stepper = self._test_steppers.get(nqz)
+            if stepper is None:
+                stepper = self._stepped_cw_class(board.board, gen_ch=self._generator_channel, nqz=nqz,
+                                                 check_zone=False)
+                self._test_steppers[nqz] = stepper
+            if self._test_tone is None:
+                board.claim(self.module_name)  # BoardBusyError if another RFSoC module is using the board
+            elif self._active_stepper is not None:
+                self._active_stepper.stop()
+            try:
+                board.board.check_gain(gain)  # board limit, without the board module's warning at every point
+                played = stepper.configure([frequency], gain)[0]
+                stepper.start()
+            except Exception:
+                try:
+                    stepper.stop()
+                except Exception:
+                    self.log.exception('Could not switch the RFSoC outputs off:')
+                self._active_stepper = None
+                self._test_tone = None
+                board.release(self.module_name)
+                if self.module_state() == 'locked':
+                    self.module_state.unlock()
+                raise
+            self._active_stepper = stepper
+            self._test_tone = (played, gain, nqz)
+            if self.module_state() == 'idle':
+                self.module_state.lock()
+            return played
+
     # ---------------------------------------------------------------- helpers
     def _switch_on(self, frequencies, gain):
         board = self._board()
@@ -329,6 +439,7 @@ class RFSoCMicrowave(MicrowaveInterface):
                 self.log.exception('Could not switch the RFSoC outputs off:')
             board.release(self.module_name)
             raise
+        self._active_stepper = self._stepper
         self.module_state.lock()
 
     def _nominal(self):

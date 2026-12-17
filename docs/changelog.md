@@ -19,6 +19,16 @@
 - Fixed laser polling in `laser_logic.LaserLogic._query_loop_body` to leave `laser_logic` stuck in locked module state
 
 ### New Features
+- BocquelLab: parameter sweep logic and GUI (`logic/bocquellab/parameter_sweep_logic.py`, `gui/bocquellab/parameter_sweep`): repeats an ODMR scan (vs microwave power) or the loaded pulsed sequence, e.g. Rabi (vs microwave power or frequency) through the existing logic modules; live 2D map, fit per step (Lorentzian dip / decaying sine), fit result vs the swept parameter, optional refocus every n steps with the laser switched to constant power and back; laser power as a third swept parameter; Save button with name tag (also during a sweep): 2D matrix file (row 0 = x axis, column 0 = swept values, `numpy.loadtxt`), fit results vs set and applied value, figure, all settings of the used measurement, sweep and laser in the header; display selector Contrast / Normalized / Signal for map and trace
+- BocquelLab pulsed GUI: "Stop after" time and / or sweeps (Analysis tab) for measurements started with its Start button, optional auto-save
+- BocquelLab: "auto-save" check boxes in the ODMR, pulsed, confocal scan (per dock), pulsed ODMR and saturation GUIs: save at the end of a measurement started with the box ticked
+- BocquelLab: pulsed ODMR logic and GUI (`pulsed_odmr_logic`, `gui/bocquellab/pulsed_odmr`) with a pi pulse from the Rabi fit, predefined method `pulsed_odmr_point`, averaged sweeps, Lorentzian fit, refocus, previous pulsed settings restored
+- BocquelLab: predefined methods `ramsey_pulses` and `hahnecho_pulses` with the pi/2, pi and 3pi/2 lengths typed in (pulse offset of the RFSoC microwave edges), log or linear tau
+- Thorlabs Zelux camera driver (`camera.thorlabs.thorlabs_zelux.ThorlabsZelux`, `CameraInterface`, Thorlabs Scientific Camera SDK)
+- BocquelLab: saturation curve logic and GUI (`saturation_logic`, `gui/bocquellab/saturation`), replaces the `saturation_curve.py` script: power calibration, NV and background sweeps, fit
+- BocquelLab: one save name tag shared by the ODMR, pulsed, confocal scan and parameter sweep GUIs (`gui/bocquellab/shared_save_tag.py`): typing in one save field fills all the others, GUIs opened later start with it; qudi session only
+- BocquelLab: "Contrast" second plot in the pulsed analysis tab (`logic/pulsed/alt_plot_methods/bocquellab_contrast_alt_plot.py`): (S / S_bright - 1) x 100 %, S_bright = mean of the highest 10 % of the points
+- BocquelLab: RFSoC microwave power calibration logic and GUI (`rfsoc_power_calibration_logic`, `gui/bocquellab/rfsoc_power_calibration`): DAC alone, amplifier chain or both, one frequency or a frequency sweep, estimated power at the antenna; test tone method in `rfsoc_microwave`, simulated USBADC detector for `dummy.cfg`
 - Refactored pulsed logic modules to use module finder that was added to core
 - Added hardware file `hardware.ni_x_series.ni_x_series_counter` to use NI 63xx cards as fastcounters for pulsed measurements.
 - Added resizeable `PulseBlockEditor` columns in `pulsed_gui`

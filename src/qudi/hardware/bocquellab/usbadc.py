@@ -186,6 +186,20 @@ class BocquelLabUsbAdc(ProcessValueInterface):
             return volts
         return self._power_for_voltage(volts)
 
+    # ---------------------------------------------------------------- for other modules (power calibration logic)
+    @property
+    def attenuation(self):
+        """ dB added to the detector power in the power channel (attenuator in front of the detector). """
+        return self._attenuation
+
+    @property
+    def calibration_measured(self):
+        return self._calibration_measured
+
+    def detector_power_for_voltage(self, volts):
+        """ Power in dBm at the detector input (without the attenuation) for a detector voltage in V. """
+        return self._power_for_voltage(volts) - self._attenuation
+
     # ---------------------------------------------------------------- helpers
     def _power_for_voltage(self, volts):
         """ Power in dBm at the measured point: calibration table (linear, extrapolated from the end segments)

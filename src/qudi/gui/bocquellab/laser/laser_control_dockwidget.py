@@ -91,6 +91,7 @@ class BocquelLabLaserControlDockWidget(AdvancedDockWidget):
     buttons, whose text field collapses to 1 px under the qdark stylesheet, so the values were never visible.
     """
     sigControlModeChanged = QtCore.Signal(object)
+    sigRunModeChanged = QtCore.Signal(bool)  # True: digital modulation, False: constant
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -132,11 +133,42 @@ class BocquelLabLaserControlDockWidget(AdvancedDockWidget):
         )
         main_layout.addWidget(group_box, 2, 0, 1, 2)
 
-        self.measured_power_label, self.power_setpoint_spinbox = self._add_quantity_box(main_layout, 3, 'Power', 'W')
-        self.measured_current_label, self.current_setpoint_spinbox = self._add_quantity_box(
-            main_layout, 4, 'Current', self._current_unit
+        # Run mode (lasers with a digital modulation input; hidden otherwise, see show_run_mode)
+        self.run_mode_group_box = QtWidgets.QGroupBox('Run Mode')
+        layout = QtWidgets.QGridLayout()
+        self.run_mode_group_box.setLayout(layout)
+        self._run_mode_button_group = run_mode_group = QtWidgets.QButtonGroup(self)
+        self.run_mode_constant_radio_button = QtWidgets.QRadioButton('Constant')
+        self.run_mode_constant_radio_button.setToolTip(
+            'Laser emits continuously at the power / current setpoint below (confocal scan, time series, ODMR).'
         )
-        main_layout.setRowStretch(5, 1)
+        self.run_mode_modulation_radio_button = QtWidgets.QRadioButton('Digital modulation')
+        self.run_mode_modulation_radio_button.setToolTip(
+            'Laser emits the ON power only while its digital modulation input is high (pulse generator: '
+            'RFSoC PMOD0_0 or M8190A marker), nothing while it is low. For pulsed measurements.'
+        )
+        run_mode_group.addButton(self.run_mode_constant_radio_button)
+        run_mode_group.addButton(self.run_mode_modulation_radio_button)
+        layout.addWidget(self.run_mode_constant_radio_button, 0, 0)
+        layout.addWidget(self.run_mode_modulation_radio_button, 0, 1)
+        layout.addWidget(QtWidgets.QLabel('ON power:'), 1, 0)
+        self.modulation_power_spinbox = FixedUnitSpinBox('W')
+        self.modulation_power_spinbox.setMinimumWidth(90)
+        self.modulation_power_spinbox.setToolTip('Power emitted while the modulation input is high.')
+        layout.addWidget(self.modulation_power_spinbox, 1, 1)
+        self.run_mode_label = QtWidgets.QLabel('-')
+        self.run_mode_label.setTextInteractionFlags(QtCore.Qt.TextInteractionFlag.TextSelectableByMouse)
+        layout.addWidget(self.run_mode_label, 2, 0, 1, 2)
+        self.run_mode_constant_radio_button.clicked.connect(lambda: self.sigRunModeChanged.emit(False))
+        self.run_mode_modulation_radio_button.clicked.connect(lambda: self.sigRunModeChanged.emit(True))
+        self.run_mode_group_box.setVisible(False)
+        main_layout.addWidget(self.run_mode_group_box, 3, 0, 1, 2)
+
+        self.measured_power_label, self.power_setpoint_spinbox = self._add_quantity_box(main_layout, 4, 'Power', 'W')
+        self.measured_current_label, self.current_setpoint_spinbox = self._add_quantity_box(
+            main_layout, 5, 'Current', self._current_unit
+        )
+        main_layout.setRowStretch(6, 1)
         main_widget.setSizePolicy(QtWidgets.QSizePolicy.Policy.Fixed, QtWidgets.QSizePolicy.Policy.Expanding)
 
     @staticmethod
@@ -172,3 +204,43 @@ class BocquelLabLaserControlDockWidget(AdvancedDockWidget):
     def set_measured_current(self, value):
         """ @param float value: measured current in the laser's current unit, or None if unknown; A shown in mA """
         self.measured_current_label.setText(format_fixed_unit(value, self._current_unit))
+
+    def set_run_mode_enabled(self, enabled):
+        """ Enable / disable the run mode controls (disabled while a change is under way). """
+        for widget in (self.run_mode_constant_radio_button, self.run_mode_modulation_radio_button,
+                       self.modulation_power_spinbox):
+            widget.setEnabled(enabled)
+
+    def set_run_mode(self, settings, digital):
+        """ @param dict settings: modulation settings of the laser logic (None: unknown)
+        @param bool digital: True if the laser is in digital power modulation
+        """
+        if settings is None:
+            self._uncheck_run_mode_buttons()
+            self.run_mode_label.setText('Run mode unknown (read error, see log)')
+            self.set_run_mode_enabled(True)
+            return
+        run_mode = str(settings.get('run_mode', '?'))
+        if digital:
+            self.run_mode_modulation_radio_button.setChecked(True)
+            text = f'{run_mode}: emits only while the input is high'
+        elif run_mode.lower().startswith('constant'):
+            self.run_mode_constant_radio_button.setChecked(True)
+            text = run_mode
+        else:  # e.g. CurrentModulation or analog modulation, set in Cobolt Monitor
+            self._uncheck_run_mode_buttons()
+            analog = ', analog input on' if settings.get('analog') else ''
+            text = f'{run_mode}{analog} (not set by qudi)'
+        self.run_mode_label.setText(text)
+        power = settings.get('modulation_power')
+        if power is not None and not self.modulation_power_spinbox.hasFocus():
+            self.modulation_power_spinbox.blockSignals(True)
+            self.modulation_power_spinbox.setValue(power)
+            self.modulation_power_spinbox.blockSignals(False)
+        self.set_run_mode_enabled(True)
+
+    def _uncheck_run_mode_buttons(self):
+        self._run_mode_button_group.setExclusive(False)
+        self.run_mode_constant_radio_button.setChecked(False)
+        self.run_mode_modulation_radio_button.setChecked(False)
+        self._run_mode_button_group.setExclusive(True)

@@ -97,7 +97,7 @@ rewiring** (APD 1 on PFI0 for ODMR, pulsed, confocal; APD 2 for the time series)
 2. Pulsed: RFSoC `PulserInterface` only (digital channels laser gate, microwave gate, and a marker on a spare
    PMOD pin to the NI gate input PFI1), with the unchanged `fast_counter_ni`; channel names and settings as
    the M8190A setup in `lab_setup.cfg`, so that switching is a config change (done in simulation and on the
-   open board, see below; `lab_setup.cfg` blocks only after the user has seen them).
+   open board, see below; blocks `pulsed_gui_rfsoc` ... `rfsoc_pulser` in `lab_setup.cfg` since 2026-12-11, approved by the user; laser trigger PMOD0_0 -> Cobolt modulation input, Cobolt in modulation mode set in Cobolt Monitor).
 3. Next stage, not built yet (keep the board module ready for it): RFSoC edge counters for both APDs (APD 1 =
    NV- on readout 0 / ADC_D, APD 2 = NV0 on readout 1 / ADC_C) for ODMR with on-board sweep, gated counting,
    two-channel time series and per-shot counts; extra laser gate lines on PMOD pins; DAC_A left free.
@@ -156,7 +156,9 @@ Modules and tools:
   frequency list sits in the tProc data memory and `trigger_scan_point()` restarts a 20-word program that
   plays the next entry (`rfsoc_nv.SteppedCW`, one network call per point); `reset_scan()` checks that the
   board did every step. Power in dBm through `calibration_gain` / `calibration_power` (placeholder until
-  measured, `calibration_measured: False` logs a warning); own mandatory `max_gain`; holds the board
+  measured, `calibration_measured: False` logs a warning), or `power_unit: 'gain'`: every "power" is the DAC
+  gain itself (BocquelLab ODMR GUI: integer "gain" fields; the ODMR logic resets its saved powers to the
+  minimum when the unit changes; the pulsed microwave follows the same unit); own mandatory `max_gain`; holds the board
   (`claim`) while the output is on; `off()` = all outputs off. `laser_gate_pins: [0]` holds PMOD0_0 high
   while the output is on (needed when the laser modulation input is on the RFSoC).
 - `hardware/bocquellab/rfsoc_sim_odmr_counter.py` (`RFSoCSimOdmrCounter`): the NI stepped ODMR counter with
@@ -177,6 +179,72 @@ Modules and tools:
 - `hardware/bocquellab/rfsoc_sim_fast_counter.py` (`RFSoCSimFastCounter`): gated fast counter on the simulated
   experiment with the behaviour of `fast_counter_ni` (10 ns bins, record per marker edge, row = edge number
   modulo number of gates); `dummy.cfg` only (`pulsed_gui_rfsoc`, `pulsed_master_logic_rfsoc`, ...).
+- Parameter sweep: `logic/bocquellab/parameter_sweep_logic.py` + `gui/bocquellab/parameter_sweep/`
+  (`parameter_sweep_logic` / `parameter_sweep_gui`, both configs). Drives `odmr_logic_rfsoc` (ODMR vs power) or
+  `pulsed_master_logic_rfsoc` (loaded sequence vs ext. microwave power or frequency) through their own signals and
+  slots, never the hardware; optional refocus via `scanning_optimize_logic`, laser to constant power for it and back
+  (`laser_logic`). Laser power is also a swept parameter (modulation ON power in digital modulation, else the
+  setpoint; 1.5 s settling; pulsed sweeps refused while the laser is not in digital modulation). Saved files
+  (`_matrix.dat`: row 0 = x axis, column 0 = swept values, [0,0] = NaN; `_fits.dat`; `.png`) carry the settings
+  of the used measurement, the sweep and the laser in the header. Display Contrast / Normalized / Signal (display
+  only); contrast = (S / S_bright - 1) x 100 %, S_bright = mean of the highest 10 % of the points, shared with the
+  "Contrast" second plot of the pulsed GUI (`logic/pulsed/alt_plot_methods/bocquellab_contrast_alt_plot.py`); the
+  Rabi fit contrast is (bright - dark) / bright to match. Pulsed step end: counting time / sweeps from `sigTimerUpdated` (the pulsed logic keeps the old
+  sweep count until its first analysis). Tested offline (fake logics) and in an isolated headless qudi on the
+  simulated board (other ports, `USERPROFILE` / `APPDATA` redirected); not yet on the setup.
+- `gui/bocquellab/pulsed/pulsed_maingui.py` (`pulsed_gui_rfsoc`): "Stop after" minutes / sweeps (first reached, 0 =
+  off) and "auto-save", only for measurements started with that GUI's Start button (the parameter sweep is not
+  affected); sweeps ignored while elapsed time is 0 (stale count of the previous run). Also the class of `pulsed_gui`
+  (M8190A) in `lab_setup.cfg` since 2026-12-13. A GUI module can be loaded anew without restarting qudi: Reload of
+  that module in the manager (its logic keeps running).
+- "auto-save" check boxes (state kept as status variable): BocquelLab ODMR GUI (toolbar, after the save tag; saves at
+  the end of a scan started with it, runtime or Stop), pulsed GUI (any end of a measurement started with its Start),
+  scanner GUI (one per scan dock, follows the box state at scan start; saves once the data logic has the scan in its
+  history, marshalled to the main thread with `QTimer.singleShot(0, self._mw, ...)` because that slot can run in the
+  data logic thread), pulsed ODMR and saturation GUIs. Parameter sweep and time series already save by themselves.
+- Pulsed ODMR: `logic/bocquellab/pulsed_odmr_logic.py` (`pulsed_odmr_logic`, connectors `pulsed_master_logic`,
+  optional `optimize_logic`, `laser_logic`; option `power_unit`) + `gui/bocquellab/pulsed_odmr/` (`pulsed_odmr_gui`).
+  Pi pulse (not pi/2) typed in or taken from the Rabi fit of the pulsed logic (bounded 2 ns..100 us); predefined
+  method `pulsed_odmr_point` in `logic/pulsed/predefined_generate_methods/bocquellab_predefined_methods.py` (laser
+  reference, pi, laser signal; 2 lasers, invoke settings); one point = ext. microwave frequency + start / stop of
+  the pulsed measurement for the dwell time; contrast (sig / ref - 1) x 100 %, sweeps averaged, Lorentzian (1-3 dips)
+  fit, refocus every n sweeps; the previous sequence, invoke flag, ext. microwave and counter settings are restored
+  at the end. Files `.dat`, `_sweeps.dat`, `.png`. Frequency step must be below the pi-limited linewidth (~0.8 / pi).
+- `bocquellab_predefined_methods.py` also has `ramsey_pulses` and `hahnecho_pulses`: pi/2, pi, 3pi/2 typed in (0 = from
+  the Rabi period), tau = free time edge to edge, linear or log spacing. Needed on the RFSoC because the microwave
+  edges add a fixed time to every pulse (measured +44 ns at gain ~4000, 2026-12-13): offset d = T/2 - t_pi from a
+  Rabi (T = period, t_pi = first minimum), pi/2 = T/4 - d, 3pi/2 = 3T/4 - d. qudi's spin-lock methods (HHamp, HHtau,
+  HHpol) need amplitude / phase control and cannot run on the RFSoC.
+- Saturation curve: `logic/bocquellab/saturation_logic.py` (`saturation_logic`, connectors `laser_logic`,
+  `time_series_logic`, optional `power_monitor_logic`, `optimize_logic`) + `gui/bocquellab/saturation/`
+  (`saturation_gui`): the GUI version of `qudi-config/scripts/saturation_curve.py` (calibration with the power
+  meter, NV sweep, background sweep, fit, same file format in `<daily>/saturation_curve/`); laser restored after
+  every sweep; ND filter mismatch with the calibration is flagged.
+- New logic modules with public start / stop methods emit an internal queued signal to their own thread (a QTimer
+  cannot be started from the caller's thread, e.g. the console).
+- Save name tag: `gui/bocquellab/shared_save_tag.py` (`link_save_tag(line_edit)`) links the save fields of the
+  BocquelLab ODMR, pulsed, scanner (every scan dock), parameter sweep, pulsed ODMR and saturation GUIs: typing in one fills all, a GUI opened
+  later starts with the last tag; held in memory for the qudi session only. New lab GUIs with a save field link it too.
+- RFSoC microwave power calibration: `logic/bocquellab/rfsoc_power_calibration_logic.py` (connectors
+  `microwave` = `rfsoc_microwave`, `detector` = `usbadc`) and `gui/bocquellab/rfsoc_power_calibration/`
+  (`rfsoc_power_calibration_gui`). Setups "dac" (DAC_B straight to the detector), "port2" (amplifier ->
+  circulator 1 -> 2 -> attenuator -> detector: power sent to the antenna), "port3_open" (port 2 open, e.g. the
+  antenna cable unplugged; port 3 -> attenuator -> detector; sent = measured point + 0.75 dB) and "port3_antenna"
+  (antenna on port 2, port 3 sees its reflection: reflected power, return loss, absorbed power; the power sent
+  comes from the last port2 / port3_open run). With 30 dB in front of the detector a well matched antenna
+  reflects below the detector range (shown as "return loss > x dB"): use 10-20 dB there. One frequency or a
+  frequency sweep, one gain or a gain sweep (start, stop, step), Nyquist zone automatic. Plays through
+  `rfsoc_microwave.play_test_tone()` (raw gain, laser pins low, same gain limit, `off()` ends it, output off
+  confirmed before every cabling request). Status variables: last dac result (DAC -> port 2 gain of later
+  port2 / port3_open runs) and last port2 / port3_open result (power sent, for port3_antenna), each with its
+  date. Files in the daily data folder (`_SIMULATION` with the simulated board;
+  `rfsoc_sim_power_detector.py` stands in for the USBADC in `dummy.cfg`). Script equivalent without qudi:
+  `RFSoC-NV\tools\mw_power_chain.py`. Circulator Pasternack PE83CR005: 2-4 GHz, 0.75 dB per pass.
+- Measured 2026-12-09/10 at 2870 MHz with the USBADC detector (datasheet calibration, 1-2 dB): DAC_B alone
+  -8.6 dBm at full scale (zone 2; -9.1 dBm zone 1); after amplifier + circulator (port 2 open) +18.8 dBm at
+  full scale, +10.3 dBm at gain 8000; amplifier path gain about 31 dB, compressing above gain ~16000 although
+  the datasheet P1dB is +32 dBm (28 V supply from the USBADC board, 1 A max, not checked yet). `max_gain` of
+  `rfsoc_board` and `rfsoc_microwave` in `lab_setup.cfg` is 32766 since then (user decision 2026-12-10).
 - tProc v1 facts every long program must respect (firmware source `qick/firmware/ip/axis_tproc64x32_x8_v1`,
   confirmed by measurement): 48-bit clock; 16-entry queue per output port, the processor stalls while one is
   full; queues are NOT flushed by a stop or start, so outputs left in them block that port until the clock
@@ -514,6 +582,12 @@ What the template encodes:
   Cobolt 06-01 laser (`laser/cobolt_06_laser.py`; pulls in pyserial; version 0.2.2 on the lab PC). When extending
   that driver, read the installed source (`python -c "import pycobolt; print(pycobolt.__file__)"`), not the
   GitHub page; the command set is in `docs/D0951-D-Manual-Cobolt-06-01-Series-12-V.pdf`, section 4.6.
+- Thorlabs Zelux camera (`camera/thorlabs/thorlabs_zelux.py`, config name `zelux_camera`, used by `camera_logic` /
+  `camera_gui` in `lab_setup.cfg`): needs **`thorlabs_tsi_sdk`** (Thorlabs "Scientific Camera Support" download, Python
+  toolkit, `pip install --no-deps thorlabs_tsi_camera_python_sdk_package.zip`, not on PyPI; 1.2.0 installed on the lab
+  PC 2026-12-15 from the "linux" download, which also contains the Windows DLLs). Close ThorImageCAM first.
+  `camera/thorlabs/thorlabs_DCx.py` is for the older DCx (uc480) cameras and does not open a Zelux. Not yet tested
+  on the camera (2026-12-14).
 - Set `timeout`, `write_termination`, `read_termination` explicitly in `open_resource`; route every write/query
   through `_write`/`_query` helpers under the `Mutex`.
 - Constraints (channels, units, limits) are built in `on_activate`, ideally from `*IDN?` / device queries, with
